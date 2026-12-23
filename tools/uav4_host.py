@@ -248,10 +248,11 @@ class Host:
             raise self.ping_error
         console = self.console
         if console is not None and console.ended.is_set():
-            if console.optional and (not self.confirming or not console.lines.empty()):
-                return
+            # Lỗi đọc nghĩa là không còn nghe được lệnh dừng: luôn dừng khẩn, kể cả --run.
             if console.error is not None:
                 raise SafetyError(f"Lỗi đọc bàn phím: {console.error}")
+            if console.optional and (not self.confirming or not console.lines.empty()):
+                return
             raise EOFError("Đã hết dữ liệu nhập (EOF).")
 
     def read_line(self, awaiting_stop=False):

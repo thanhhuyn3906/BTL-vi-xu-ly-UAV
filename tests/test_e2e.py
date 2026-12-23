@@ -181,6 +181,16 @@ class Tool:
         time.sleep(pause)
         return t0
 
+    def raw(self, data):
+        """Ghi byte tho vao stdin (vd byte hong utf-8); tra ve luc ghi."""
+        t0 = time.monotonic()
+        try:
+            self.proc.stdin.buffer.write(data)
+            self.proc.stdin.buffer.flush()
+        except OSError:
+            pass
+        return t0
+
     def eof(self):
         if self.proc.stdin is None:
             return
@@ -907,6 +917,83 @@ class E2E:
                 check("ARM" not in r.p.words(), f"{name}: van ARM")
                 check(r.p.stopped_cleanly(), f"{name}: khong '!' roi ngung PING/STATUS: {r.p.words()[-6:]}")
 
+    # ---- loi doc stdin (muc 10): dung khan ngay, ma 1 ----
+    def _read_error(self, name, r, then_stop=False):
+        t0 = r.tool.raw(b"\xff\n")
+        if then_stop:
+            time.sleep(0.25)
+            r.tool.raw(b"STOP\n")
+            r.tool.eof()
+        self._wait(lambda: r.p.t_sent("!") is not None, 1.5)
+        bang = r.p.t_sent("!")
+        check(bang is not None and bang - t0 <= 0.2,
+              f"{name}: stdin hong -> board nhan '!' sau {'>1,5 s' if bang is None else f'{bang - t0:.3f} s'}")
+        if bang is None:
+            return
+        r.finish(name, 1, 8)
+        check(r.p.stopped_cleanly(), f"{name}: con PING/STATUS sau '!': {r.p.words()[-6:]}")
+        extra = [w for t, w in r.p.up_log if t > bang and w != "!"]
+        check(not extra, f"{name}: sau '!' van gui {extra[:4]}")
+        check(all(x["out1"] == 1000 for t, x in r.p.states() if t > bang + 0.2), f"{name}: ga khong ve 1000")
+        r.board(name, ("EMERGENCY_STOP",))
+
+    def _read_error_in_run(self, command, ready):
+        for then_stop in (False, True):
+            name = f"--run {command!r} stdin hong" + (" roi STOP" if then_stop else "")
+            with Rig(self, ["--run", command], rpm=True) as r:
+                if not self._wait(lambda: any(ready(x) for _, x in r.p.states()), 8):
+                    check(False, f"{name}: bai khong toi buoc can thu")
+                    continue
+                self._read_error(name, r, then_stop)
+
+    def loi_stdin_hold(self):
+        self._read_error_in_run("hold 20 8", lambda x: x["out1"] == 1200)
+
+    def loi_stdin_cycle(self):
+        self._read_error_in_run("cycle 100 20", lambda x: x["out1"] == 1200)
+
+    def loi_stdin_armtest(self):
+        self._read_error_in_run("armtest 3", lambda x: x["state"] == "ARMING_CHECK")
+
+    def _read_error_typed(self, command, ready):
+        for then_stop in (False, True):
+            name = f"go tay {command or 'ARMED 20%'} stdin hong" + (" roi STOP" if then_stop else "")
+            with Rig(self, rpm=True) as r:
+                if command is None:
+                    self._typed_armed(r)
+                else:
+                    self._ready(r)
+                    r.tool.type(command, 0)
+                    if not self._wait(lambda: any(ready(x) for _, x in r.p.states()), 8):
+                        check(False, f"{name}: bai khong toi buoc can thu")
+                        continue
+                self._read_error(name, r, then_stop)
+
+    def loi_stdin_go_tay(self):
+        self._read_error_typed(None, None)
+
+    def loi_stdin_go_tay_hold(self):
+        self._read_error_typed("hold 20 8", lambda x: x["out1"] == 1200)
+
+    def loi_stdin_go_tay_cycle(self):
+        self._read_error_typed("cycle 100 20", lambda x: x["out1"] == 1200)
+
+    def loi_stdin_go_tay_armtest(self):
+        self._read_error_typed("armtest 3", lambda x: x["state"] == "ARMING_CHECK")
+
+    def loi_stdin_o_cau_hoi(self):
+        for name, args, line in (("--run o hoi DA THAO stdin hong", ["--run", "armtest 1"], None),
+                                 ("go tay o hoi DA THAO stdin hong", [], "ARM")):
+            for then_stop in (False, True):
+                with Rig(self, args, flag=False) as r:
+                    if line:
+                        self._ready(r)
+                        r.tool.type(line, 0)
+                    check(self._wait(lambda: "DA THAO" in r.tool.text(), 8), f"{name}: khong hoi DA THAO")
+                    time.sleep(0.2)
+                    self._read_error(name, r, then_stop)
+                    check("ARM" not in r.p.words(), f"{name}: van ARM")
+
     def dong_khac_giua_bai(self):
         """Dong go trong luc bai chay bi bo, khong chay sau bai."""
         with Rig(self) as r:
@@ -936,7 +1023,9 @@ PARTS = ("cycle", "csv_nhip", "armtest", "armtest_co_loi", "hold", "hold_na", "q
          "ctrl_c_go_tay", "ctrl_c_trong_bai", "mat_status_trong_bai", "mat_status_go_tay", "disarm_mat",
          "disarm_ack_gia", "mat_cong", "cong_khong_mo_duoc", "dung_giua_cycle", "dung_giua_hold", "dung_luc_arming",
          "dung_o_hoi_da_thao", "dung_o_hoi_da_rut_pin", "dung_khi_run", "dong_khac_giua_bai", "cal_khi_dang_armed", "disarm_tay_bi_err",
-         "disarm_tay_need_reset", "run_pipe_dung", "run_het_stdin", "run_het_stdin_o_cau_hoi")
+         "disarm_tay_need_reset", "run_pipe_dung", "run_het_stdin", "run_het_stdin_o_cau_hoi", "loi_stdin_hold", "loi_stdin_cycle",
+         "loi_stdin_armtest", "loi_stdin_go_tay", "loi_stdin_go_tay_hold",
+         "loi_stdin_go_tay_cycle", "loi_stdin_go_tay_armtest", "loi_stdin_o_cau_hoi")
 
 
 def main():
@@ -953,7 +1042,7 @@ def main():
         except Exception as e:  # noqa: BLE001
             check(False, f"{name}: {e!r}")
 
-    with ThreadPoolExecutor(8) as pool:
+    with ThreadPoolExecutor(12) as pool:
         list(pool.map(guard, parts))
     return done()
 
