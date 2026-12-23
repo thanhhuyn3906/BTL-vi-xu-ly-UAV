@@ -4,9 +4,11 @@
 
 static UART_HandleTypeDef huart1;
 static volatile char rx_data[UART_RX_SIZE];
+static volatile bool rx_error[UART_RX_SIZE];
 static volatile char tx_data[UART_TX_SIZE];
 static volatile uint16_t rx_head, rx_tail, tx_head, tx_tail;
-static volatile bool rx_fault;
+static volatile bool rx_fault_pending;
+static volatile bool rx_stop;
 static volatile uint32_t error_count;
 
 void uart_link_init(void)
@@ -44,19 +46,35 @@ void uart_link_irq(void)
 {
     uint32_t status = USART1->SR;
 
-    if (status & (USART_SR_RXNE | USART_SR_ORE)) {
+    if (status & (USART_SR_RXNE | USART_SR_ORE | USART_SR_FE | USART_SR_NE)) {
         char value = (char)USART1->DR;
-        if (status & (USART_SR_ORE | USART_SR_FE | USART_SR_NE)) {
-            rx_fault = true;
+        bool damaged = (status & (USART_SR_FE | USART_SR_NE)) != 0U;
+        bool overrun = (status & USART_SR_ORE) != 0U;
+        bool received = (status & USART_SR_RXNE) != 0U;
+
+        if (damaged || overrun) {
             error_count++;
         }
-        uint16_t next = (uint16_t)((rx_head + 1U) % UART_RX_SIZE);
-        if (next != rx_tail) {
-            rx_data[rx_head] = value;
-            rx_head = next;
-        } else {
-            rx_fault = true;
-            error_count++;
+        if (received) {
+            uint16_t next = (uint16_t)((rx_head + 1U) % UART_RX_SIZE);
+            if (next != rx_tail) {
+                rx_data[rx_head] = value;
+                rx_error[rx_head] = rx_fault_pending || damaged;
+                rx_head = next;
+                rx_fault_pending = false;
+            } else {
+                if (value == '!') {
+                    rx_stop = true;
+                    rx_fault_pending = false;
+                } else {
+                    rx_fault_pending = true;
+                }
+                error_count++;
+            }
+        }
+        // ORE lam mat byte ke tiep byte dang nam trong DR.
+        if (overrun || (damaged && !received)) {
+            rx_fault_pending = true;
         }
     }
 
@@ -72,13 +90,22 @@ void uart_link_irq(void)
 
 bool uart_link_read(char *out, bool *error)
 {
-    if (rx_tail == rx_head) {
+    if (!rx_stop && rx_tail == rx_head) {
         return false;
     }
-    *out = rx_data[rx_tail];
-    rx_tail = (uint16_t)((rx_tail + 1U) % UART_RX_SIZE);
-    *error = rx_fault;
-    rx_fault = false;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (rx_stop) {
+        rx_tail = rx_head;
+        rx_stop = false;
+        *out = '!';
+        *error = false;
+    } else {
+        *out = rx_data[rx_tail];
+        *error = rx_error[rx_tail];
+        rx_tail = (uint16_t)((rx_tail + 1U) % UART_RX_SIZE);
+    }
+    __set_PRIMASK(primask);
     return true;
 }
 

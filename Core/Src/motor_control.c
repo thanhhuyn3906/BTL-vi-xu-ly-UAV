@@ -68,13 +68,15 @@ void motor_tick(void)
     }
 }
 
-void motor_calibration_output(bool high)
+#if CAL_ENABLED
+void motor_calibration_high(uint8_t motor)
 {
-    for (uint8_t i = 0; i < MOTOR_COUNT; i++) {
-        output_us[i] = high ? ESC_PULSE_MAX_US : ESC_PULSE_STOP_US;
-        pwm_write_us(i, output_us[i]);
+    if (motor < MOTOR_COUNT) {
+        output_us[motor] = ESC_PULSE_MAX_US;
+        pwm_write_us(motor, output_us[motor]);
     }
 }
+#endif
 
 uint16_t motor_output_us(uint8_t motor)
 {
