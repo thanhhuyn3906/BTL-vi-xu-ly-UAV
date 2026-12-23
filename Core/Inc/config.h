@@ -9,13 +9,17 @@
 
 #define THROTTLE_LIMIT_PCT     30U
 
-#define CONTROL_PERIOD_MS      10U
-#define RAMP_UP_US_PER_TICK    4U
-#define RAMP_DOWN_US_PER_TICK  8U
+#define CONTROL_PERIOD_MS      5U
+#define RAMP_UP_US_PER_TICK    2U
+#define RAMP_DOWN_US_PER_TICK  4U
 
 #define LINK_TIMEOUT_MS        300U
 #define ARMING_CHECK_MS        2000U
+#define CAL_WAIT_TIMEOUT_MS    10000U
 #define CAL_HIGH_TIMEOUT_MS    10000U
+#ifndef CAL_ENABLED
+#define CAL_ENABLED            0U
+#endif
 
 #define IWDG_RELOAD            199U
 

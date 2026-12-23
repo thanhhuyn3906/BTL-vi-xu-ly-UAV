@@ -12,10 +12,24 @@
 static char line[CMD_LINE_SIZE];
 static uint8_t length;
 static bool discard;
+static bool after_stop;
+
+static void stop_now(void)
+{
+    safety_estop();
+    motor_stop_all();
+}
+
+void command_init(void)
+{
+    length = 0;
+    discard = false;
+    after_stop = false;
+}
 
 static bool parse_number(const char *text, uint32_t max, uint32_t *value)
 {
-    if (text == NULL || !isdigit((unsigned char)text[0]) || strlen(text) > 4U) {
+    if (text == NULL || !isdigit((unsigned char)text[0])) {
         return false;
     }
     char *end;
@@ -25,6 +39,14 @@ static bool parse_number(const char *text, uint32_t max, uint32_t *value)
     }
     *value = (uint32_t)parsed;
     return true;
+}
+
+static uint8_t parse_motor(const char *text)
+{
+    if (text[0] == 'M' && text[1] >= '1' && text[1] <= '4' && text[2] == '\0') {
+        return (uint8_t)(text[1] - '1');
+    }
+    return MOTOR_COUNT;
 }
 
 static void send_status(uint32_t now)
@@ -37,16 +59,48 @@ static void send_status(uint32_t now)
         snprintf(rpm_text, sizeof(rpm_text), "%ld", (long)rpm);
     }
     snprintf(text, sizeof(text),
-             "STATE=%s LINK=%s SET=%lu,%lu,%lu,%lu OUT=%u,%u,%u,%u RPM=%s FS=%lu RXERR=%lu\r\n",
+             "STATE=%s LINK=%s SET=%lu,%lu,%lu,%lu OUT=%u,%u,%u,%u RPM=%s FS=%lu RXERR=%lu T=%lu\r\n",
              safety_state_name(),
              safety_link_ok(now) ? "OK" : "LOST",
              (unsigned long)motor_target_percent(0), (unsigned long)motor_target_percent(1),
              (unsigned long)motor_target_percent(2), (unsigned long)motor_target_percent(3),
              motor_output_us(0), motor_output_us(1), motor_output_us(2), motor_output_us(3),
              rpm_text, (unsigned long)safety_failsafe_count(),
-             (unsigned long)uart_link_error_count());
+             (unsigned long)uart_link_error_count(), (unsigned long)now);
     uart_link_write(text);
 }
+
+#if CAL_ENABLED
+static const char *run_calibration(char *argv[], int argc, uint32_t now)
+{
+    if (argc == 3 && strcmp(argv[1], "BEGIN") == 0) {
+        const char *error = safety_cal_begin(now, parse_motor(argv[2]));
+        if (error != NULL) {
+            return error;
+        }
+        motor_stop_all();
+        uart_link_write("WARN ESC_POWER_MUST_BE_OFF\r\n");
+        return NULL;
+    }
+    if (argc == 3 && strcmp(argv[1], "HIGH") == 0) {
+        uint8_t motor = parse_motor(argv[2]);
+        if (!safety_cal_high(now, motor)) {
+            return "CAL_NOT_BEGUN";
+        }
+        motor_calibration_high(motor);
+        return NULL;
+    }
+    if (argc == 2 && strcmp(argv[1], "LOW") == 0) {
+        if (safety_state() != STATE_CALIBRATING) {
+            return "NOT_CALIBRATING";
+        }
+        safety_disarm();
+        motor_stop_all();
+        return NULL;
+    }
+    return "UNKNOWN_COMMAND";
+}
+#endif
 
 static const char *run_command(char *argv[], int argc, uint32_t now)
 {
@@ -54,11 +108,13 @@ static const char *run_command(char *argv[], int argc, uint32_t now)
     uint32_t value;
 
     if (argc == 1 && strcmp(name, "STOP") == 0) {
-        safety_estop();
-        motor_stop_all();
+        stop_now();
         return NULL;
     }
     if (argc == 1 && strcmp(name, "DISARM") == 0) {
+        if (safety_state() == STATE_FAILSAFE || safety_state() == STATE_ESTOP) {
+            return "NEED_RESET";
+        }
         safety_disarm();
         motor_stop_all();
         return NULL;
@@ -72,8 +128,10 @@ static const char *run_command(char *argv[], int argc, uint32_t now)
     }
     if (argc == 1 && strcmp(name, "HELP") == 0) {
         uart_link_write("ARM DISARM STOP RESET PING STATUS HELP\r\n"
-                        "SET M1..M4 pct | THROTTLE pct | UP pct | DOWN pct\r\n"
-                        "CAL HIGH CONFIRM | CAL LOW\r\n");
+                        "SET M1..M4 pct | THROTTLE pct | UP pct | DOWN pct\r\n");
+#if CAL_ENABLED
+        uart_link_write("CAL BEGIN M1..M4 | CAL HIGH M1..M4 | CAL LOW\r\n");
+#endif
         return NULL;
     }
     if (argc == 1 && strcmp(name, "RESET") == 0) {
@@ -82,23 +140,11 @@ static const char *run_command(char *argv[], int argc, uint32_t now)
         }
         return NULL;
     }
-    if (argc == 2 && strcmp(name, "CAL") == 0 && strcmp(argv[1], "LOW") == 0) {
-        if (safety_state() != STATE_CALIBRATING) {
-            return "NOT_CALIBRATING";
-        }
-        safety_disarm();
-        motor_stop_all();
-        return NULL;
+#if CAL_ENABLED
+    if (strcmp(name, "CAL") == 0) {
+        return run_calibration(argv, argc, now);
     }
-
-    if (argc == 3 && strcmp(name, "CAL") == 0 && strcmp(argv[1], "HIGH") == 0 &&
-        strcmp(argv[2], "CONFIRM") == 0) {
-        if (!safety_calibrate(now)) {
-            return "NOT_READY";
-        }
-        motor_calibration_output(true);
-        return NULL;
-    }
+#endif
 
     bool set_one = argc == 3 && strcmp(name, "SET") == 0;
     bool set_all = argc == 2 && strcmp(name, "THROTTLE") == 0;
@@ -115,10 +161,10 @@ static const char *run_command(char *argv[], int argc, uint32_t now)
         return "BAD_VALUE";
     }
     if (set_one) {
-        if (argv[1][0] != 'M' || argv[1][1] < '1' || argv[1][1] > '4' || argv[1][2] != '\0') {
+        uint8_t motor = parse_motor(argv[1]);
+        if (!motor_set(motor, value)) {
             return "BAD_MOTOR";
         }
-        motor_set((uint8_t)(argv[1][1] - '1'), value);
     } else if (set_all) {
         motor_set_all(value);
     } else {
@@ -136,6 +182,12 @@ static void execute(char *text, uint32_t now)
         *p = (char)toupper((unsigned char)*p);
     }
     for (char *token = strtok(text, " "); token != NULL; token = strtok(NULL, " ")) {
+#if !CAL_ENABLED
+        if (argc == 0 && strcmp(token, "CAL") == 0) {
+            uart_link_write("ERR CAL_DISABLED\r\n");
+            return;
+        }
+#endif
         if (argc == 4) {
             uart_link_write("ERR TOO_MANY_ARGUMENTS\r\n");
             return;
@@ -172,34 +224,62 @@ static void execute(char *text, uint32_t now)
     }
 }
 
+static bool is_stop_line(void)
+{
+    if (length == CMD_LINE_SIZE) {
+        return false;
+    }
+    uint8_t first = 0;
+    uint8_t end = length;
+    while (first < end && line[first] == ' ') {
+        first++;
+    }
+    while (end > first && line[end - 1U] == ' ') {
+        end--;
+    }
+    return end - first == 4 && toupper((unsigned char)line[first]) == 'S' &&
+           toupper((unsigned char)line[first + 1U]) == 'T' &&
+           toupper((unsigned char)line[first + 2U]) == 'O' &&
+           toupper((unsigned char)line[first + 3U]) == 'P';
+}
+
 void command_poll(uint32_t now)
 {
     char c;
     bool error;
 
-    while (uart_link_read(&c, &error)) {
-        if (error) {
-            discard = true;
-        }
+    for (uint16_t i = 0; i < UART_RX_SIZE && uart_link_read(&c, &error); i++) {
         if (c == '!') {
-            safety_estop();
-            motor_stop_all();
+            stop_now();
             uart_link_write("ACK STOP\r\n");
             length = 0;
-            discard = false;
+            if (!after_stop) {
+                discard = false;
+            }
+            after_stop = true;
+            return;
         } else if (c == '\r' || c == '\n') {
-            if (discard) {
-                uart_link_write("ERR LINE_DISCARDED\r\n");
+            if (discard || error) {
+                if (!after_stop && is_stop_line()) {
+                    stop_now();
+                    uart_link_write("ACK STOP\r\n");
+                } else {
+                    uart_link_write("ERR LINE_DISCARDED\r\n");
+                }
             } else if (length > 0U) {
                 line[length] = '\0';
                 execute(line, now);
             }
-            length = 0;
-            discard = false;
-        } else if (length < CMD_LINE_SIZE - 1U) {
-            line[length++] = c;
-        } else {
+            command_init();
+            return;
+        } else if (after_stop) {
             discard = true;
+        } else if (length >= CMD_LINE_SIZE - 1U) {
+            length = CMD_LINE_SIZE;
+            discard = true;
+        } else {
+            line[length++] = c;
+            discard = discard || error || c < ' ' || c > '~';
         }
     }
 }

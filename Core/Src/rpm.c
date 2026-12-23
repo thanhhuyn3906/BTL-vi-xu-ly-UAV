@@ -1,12 +1,13 @@
 #include "rpm.h"
 #include "config.h"
 #include "main.h"
+#include <stdbool.h>
 
 static TIM_HandleTypeDef htim5;
 static volatile uint32_t period_us;
 static volatile uint32_t last_capture;
 static volatile uint32_t last_pulse_ms;
-static volatile uint32_t pulses;
+static volatile bool pulse_seen;
 
 void rpm_init(void)
 {
@@ -53,23 +54,33 @@ void rpm_irq(void)
     }
     uint32_t capture = TIM5->CCR1;
     uint32_t delta = capture - last_capture;
+    uint32_t now = HAL_GetTick();
+    bool consecutive = pulse_seen && now - last_pulse_ms <= RPM_TIMEOUT_MS;
 
-    if (pulses != 0U && delta < RPM_MIN_PERIOD_US) {
+    if (consecutive && delta < RPM_MIN_PERIOD_US) {
         return;
     }
-    period_us = pulses != 0U ? delta : 0U;
+    period_us = consecutive ? delta : 0U;
     last_capture = capture;
-    last_pulse_ms = HAL_GetTick();
-    pulses++;
+    last_pulse_ms = now;
+    pulse_seen = true;
 }
 
 int32_t rpm_read(uint32_t now)
 {
-    if (pulses == 0U) {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    bool seen = pulse_seen;
+    uint32_t period = period_us;
+    uint32_t last_pulse = last_pulse_ms;
+    __set_PRIMASK(primask);
+
+    if (!seen) {
         return -1;
     }
-    uint32_t period = period_us;
-    if (period == 0U || (now - last_pulse_ms) > RPM_TIMEOUT_MS) {
+    // Canh moi co the den sau khi vong lap lay now, trong cung mot vong.
+    if (period == 0U || ((now - last_pulse) > RPM_TIMEOUT_MS &&
+                         (last_pulse - now) > RPM_TIMEOUT_MS)) {
         return 0;
     }
     return (int32_t)(60000000U / period / RPM_PULSES_PER_REV);

@@ -49,6 +49,7 @@ int main(void)
     pwm_init();
     safety_init(watchdog_reset);
     motor_stop_all();
+    command_init();
     uart_link_init();
     rpm_init();
 
@@ -60,17 +61,22 @@ int main(void)
     while (1) {
         uint32_t now = HAL_GetTick();
 
-        command_poll(now);
+        SafetyState previous_state = safety_state();
         safety_update(now);
-
         SafetyState state = safety_state();
-        if (state != STATE_ARMED && state != STATE_CALIBRATING) {
+        if (state != previous_state && state != STATE_ARMED) {
             motor_stop_all();
         }
+        command_poll(now);
 
-        if (now - last_tick >= CONTROL_PERIOD_MS) {
-            last_tick = now;
-            if (state == STATE_ARMED) {
+        uint32_t elapsed = now - last_tick;
+        if (elapsed >= CONTROL_PERIOD_MS) {
+            last_tick += CONTROL_PERIOD_MS;
+            if (elapsed >= 2U * CONTROL_PERIOD_MS) {
+                // Bo nhip da lo, giu pha cua chu ky.
+                last_tick += (elapsed / CONTROL_PERIOD_MS - 1U) * CONTROL_PERIOD_MS;
+            }
+            if (safety_state() == STATE_ARMED) {
                 motor_tick();
             }
         }
